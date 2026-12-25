@@ -282,6 +282,15 @@ struct WoxLinuxWindow {
   guint32 pointer_time;
   bool visible;
   bool active;
+  // Monotonic stamp of the last show_main. The window manager resolves activation
+  // asynchronously, so a launcher shown on a hotkey can raise a focus-out before it
+  // ever owns focus; without this stamp hide-on-blur would close it immediately and
+  // the launcher would flash for a fraction of a second instead of appearing.
+  gint64 shown_at_monotonic_us;
+  // True once this window has taken focus since the last show. A focus-out arriving
+  // while this is false came from the activation handshake, not from the user
+  // switching away, so it must not trigger hide-on-blur.
+  bool focused_since_shown;
   bool animation_frame_pending;
   guint animation_tick_id;
   bool hide_on_blur;
@@ -392,6 +401,10 @@ static const char *linux_renderer_name(WoxLinuxWindow *window, WoxLinuxRenderer 
 // Must match util.LinuxDesktopAppID / util.LinuxDesktopWMClass.
 #define WOX_LINUX_DEFAULT_APP_ID "io.github.WoxLauncher.Wox"
 #define WOX_LINUX_DEFAULT_WM_CLASS "wox"
+
+// Long enough to cover a compositor's activation round trip, short enough that
+// clicking away still dismisses the launcher promptly.
+#define WOX_LINUX_FOCUS_GRACE_US (350 * 1000)
 
 static char wox_linux_app_id[256];
 static char wox_linux_wm_class[64];
@@ -3575,6 +3588,7 @@ static gboolean on_focus_in(GtkWidget *widget, GdkEventFocus *event, gpointer da
   (void)event;
   WoxLinuxWindow *window = data;
   if (!window->closed && window->visible) {
+    window->focused_since_shown = true;
     g_hash_table_remove_all(window->pressed_keys);
     if (window->input_enabled) {
       wox_linux_note_stage("im-focus-in");
@@ -3609,7 +3623,11 @@ static gboolean on_focus_out(GtkWidget *widget, GdkEventFocus *event, gpointer d
   }
   wox_linux_desktop_clear_focus(window->window);
   emit_focus(window, false);
-  if (!window->closed && window->hide_on_blur && window->visible) {
+  // Require real focus plus a settled activation window: GTK delivers a focus-out
+  // between show_main and the window manager granting activation, and hiding on it
+  // makes the launcher flash for a fraction of a second instead of appearing.
+  if (!window->closed && window->hide_on_blur && window->visible && window->focused_since_shown &&
+      g_get_monotonic_time() - window->shown_at_monotonic_us >= WOX_LINUX_FOCUS_GRACE_US) {
     hide_native(window, false);
   }
   return FALSE;
@@ -4091,6 +4109,10 @@ static void show_main(void *data) {
   window->epoch++;
   call->epoch = window->epoch;
   window->visible = true;
+  // Reset before mapping so the focus-out raised by the activation handshake below
+  // is distinguishable from the user switching away after the launcher is up.
+  window->focused_since_shown = false;
+  window->shown_at_monotonic_us = g_get_monotonic_time();
   if (window->accessory_parent != NULL) {
     WoxLinuxWindow *owner = window->accessory_parent;
     if (window->accessory_embedded) {
