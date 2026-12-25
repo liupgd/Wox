@@ -282,6 +282,11 @@ struct WoxLinuxWindow {
   guint32 pointer_time;
   bool visible;
   bool active;
+  // Monotonic stamp of the last X11 move request. Until the window manager
+  // confirms the requested origin (or the short grace expires), bounds reads
+  // report the requested origin so result-driven resizes racing the initial map
+  // cannot treat GTK's transient 0,0 position as a user move.
+  gint64 placement_pending_since_us;
   bool animation_frame_pending;
   guint animation_tick_id;
   bool hide_on_blur;
@@ -392,6 +397,13 @@ static const char *linux_renderer_name(WoxLinuxWindow *window, WoxLinuxRenderer 
 // Must match util.LinuxDesktopAppID / util.LinuxDesktopWMClass.
 #define WOX_LINUX_DEFAULT_APP_ID "io.github.WoxLauncher.Wox"
 #define WOX_LINUX_DEFAULT_WM_CLASS "wox"
+
+#define WOX_LINUX_PLACEMENT_PENDING_US (300 * 1000)
+
+static bool linux_placement_pending(const WoxLinuxWindow *window) {
+  return window != NULL && window->has_preferred_position && window->placement_pending_since_us != 0 &&
+         g_get_monotonic_time() - window->placement_pending_since_us < WOX_LINUX_PLACEMENT_PENDING_US;
+}
 
 static char wox_linux_app_id[256];
 static char wox_linux_wm_class[64];
@@ -2666,6 +2678,7 @@ static void place_window(WoxLinuxWindow *window) {
     layer_set_margin(GTK_WINDOW(window->window), WOX_EDGE_TOP, y - workarea.y);
   } else {
     gtk_window_move(GTK_WINDOW(window->window), x, y);
+    window->placement_pending_since_us = g_get_monotonic_time();
   }
   if (window->top_accessory != NULL && !window->top_accessory->accessory_embedded &&
       window->visible && window->window != NULL && gtk_widget_get_mapped(window->window)) {
@@ -3054,6 +3067,13 @@ static void destroy_linux_background_effect(WoxLinuxWindow *window) {
 static gboolean on_window_configure(GtkWidget *widget, GdkEventConfigure *event, gpointer data) {
   WoxLinuxWindow *window = data;
   int x, y;
+  if (window->placement_pending_since_us != 0 && window->has_preferred_position) {
+    int target_x = (int)roundf(window->preferred_x);
+    int target_y = (int)roundf(window->preferred_y) - window->accessory_inset;
+    if (abs(event->x - target_x) <= 1 && abs(event->y - target_y) <= 1) {
+      window->placement_pending_since_us = 0;
+    }
+  }
   if (window->top_accessory != NULL && window->top_accessory->visible && window->top_accessory->accessory_embedded &&
       wox_linux_desktop_accessory_needs_resize(widget, window->accessory_inset, (int)ceilf(window->top_accessory->preferred_height), &x, &y)) {
     window->preferred_x = x;
@@ -3071,8 +3091,15 @@ static gboolean on_window_configure(GtkWidget *widget, GdkEventConfigure *event,
 static gboolean on_window_map(GtkWidget *widget, GdkEvent *event, gpointer data) {
   (void)widget;
   (void)event;
-  apply_linux_background_effect(data);
-  trace_linux_window_geometry(data, "map");
+  WoxLinuxWindow *window = data;
+  apply_linux_background_effect(window);
+  // A ConfigureRequest sent while the X11 window is still unmapped can be
+  // replaced by the window manager's initial placement. Reapply the pending
+  // logical position once the native window is actually mapped.
+  if (window->has_preferred_position && !window->layer_move_active) {
+    place_window(window);
+  }
+  trace_linux_window_geometry(window, "map");
   return FALSE;
 }
 
@@ -4311,6 +4338,12 @@ static void get_bounds_main(void *data) {
   if (window->layer_shell_enabled && window->has_preferred_position) {
     // Wayland does not expose global top-level coordinates. Preserve the logical position
     // used for layer-shell margins so a resize does not move the launcher to the origin.
+    x = (int)window->preferred_x;
+    y = (int)window->preferred_y;
+  } else if (linux_placement_pending(window) || (window->has_preferred_position && !gtk_widget_get_mapped(window->window))) {
+    // GTK/X11 reports 0,0 for an unmapped window while the pending move has not
+    // reached the window manager yet. Callers resizing during Show must keep
+    // using the requested origin instead of treating that transient as a move.
     x = (int)window->preferred_x;
     y = (int)window->preferred_y;
   } else {
