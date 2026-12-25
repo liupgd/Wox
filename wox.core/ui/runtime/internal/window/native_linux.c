@@ -5064,6 +5064,15 @@ int32_t wox_linux_window_forward_embedded_surface_pointer(WoxLinuxWindow *window
   if (window == NULL || window->closed || window->active_web_view == NULL || window->dispatching_pointer_event == NULL) {
     return -1;
   }
+#ifdef GDK_WINDOWING_X11
+  GdkDisplay *display = gtk_widget_get_display(window->window);
+  if (display != NULL && GDK_IS_X11_DISPLAY(display)) {
+    // X11 keeps the native WebView above the main surface instead of inside
+    // the transparent overlay, so GTK delivers pointer input to the WebView
+    // directly. Forwarding the same event back duplicates input and can spin.
+    return -1;
+  }
+#endif
   window->pointer_over_web_view = kind != WOX_POINTER_LEAVE;
   if (kind == WOX_POINTER_LEAVE) {
     GdkWindow *target = gtk_widget_get_window(window->active_web_view);
