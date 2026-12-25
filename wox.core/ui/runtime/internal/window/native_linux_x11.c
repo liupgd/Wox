@@ -150,7 +150,10 @@ void wox_linux_desktop_activate(GtkWidget *widget) {
     event.xclient.window = xid;
     event.xclient.message_type = property;
     event.xclient.format = 32;
-    event.xclient.data.l[0] = 2;
+    // EWMH source indication: 1 is "application", 2 is "pager". The launcher is an
+    // application asking to be activated, and compositors are free to deprioritise
+    // pager-sourced requests, which left the launcher unfocused on KWin.
+    event.xclient.data.l[0] = 1;
     event.xclient.data.l[1] = CurrentTime;
     XSendEvent(display, DefaultRootWindow(display), False, SubstructureRedirectMask | SubstructureNotifyMask, &event);
   }
